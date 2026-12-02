@@ -84,16 +84,60 @@ async function scanDir(dir: string, out: SystemFont[], depth = 0): Promise<void>
   }
 }
 
+const STYLE_WORDS = /\b(Regular|Bold|Italic|Oblique|Light|Semilight|SemiLight|Semibold|SemiBold|Demibold|DemiBold|Black|Heavy|Medium|Thin|Hairline|ExtraLight|Extra Light|UltraLight|ExtraBold|Extra Bold|UltraBold)\b/g
+
+/**
+ * Parse `reg query` output of the Windows font registry keys. Each value is
+ * "<Display name> (TrueType)" → "<file>", e.g. "Arial Bold (TrueType)    REG_SZ    arialbd.ttf".
+ * Collections list several names joined with " & ".
+ */
+export function parseRegFonts(out: string, fontsDir: string): SystemFont[] {
+  const fonts: SystemFont[] = []
+  for (const line of out.split(/\r?\n/)) {
+    const m = line.match(/^\s+(.+?)\s+REG_SZ\s+(.+?)\s*$/)
+    if (!m) continue
+    const file = m[2]
+    if (!FONT_EXTS.has(extname(file).toLowerCase())) continue
+    const path = /^[a-zA-Z]:[\\/]|^\\\\/.test(file) ? file : join(fontsDir, file)
+    const display = m[1].replace(/\s*\((TrueType|OpenType|All res)\)\s*$/i, '')
+    for (const name of display.split(/\s+&\s+/)) {
+      const words = name.match(STYLE_WORDS) ?? []
+      const family = name.replace(STYLE_WORDS, '').replace(/\s{2,}/g, ' ').trim() || name.trim()
+      const style = words.length ? words.join(' ') : 'Regular'
+      const bold = /bold|black|heavy/i.test(style)
+      fonts.push({ family, style, weight: bold ? 700 : /light|thin/i.test(style) ? 300 : 400, italic: /italic|oblique/i.test(style), path })
+    }
+  }
+  return dedupe(fonts)
+}
+
+async function listWindowsFonts(): Promise<SystemFont[]> {
+  const fontsDir = join(process.env.WINDIR ?? 'C:\\Windows', 'Fonts')
+  const keys = [
+    'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts',
+    // Fonts installed "for this user only" (Windows 10 1809+).
+    'HKCU\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts'
+  ]
+  let out = ''
+  for (const k of keys) {
+    try { out += await run('reg', ['query', k]) } catch { /* key may not exist */ }
+  }
+  const fonts = parseRegFonts(out, fontsDir)
+  if (fonts.length) return fonts
+  // Registry unavailable: fall back to the font folders.
+  const found: SystemFont[] = []
+  for (const d of [fontsDir, join(process.env.LOCALAPPDATA ?? '', 'Microsoft', 'Windows', 'Fonts')]) await scanDir(d, found)
+  return dedupe(found)
+}
+
 export async function listSystemFonts(): Promise<SystemFont[]> {
+  if (process.platform === 'win32') return listWindowsFonts()
   try {
     const out = await run('fc-list', ['--format', '%{family[0]}\t%{style[0]}\t%{weight}\t%{slant}\t%{file}\n'])
     return parseFcList(out)
   } catch {
-    // No fontconfig (Windows / macOS): scan the usual folders.
-    const dirs =
-      process.platform === 'win32'
-        ? [join(process.env.WINDIR ?? 'C:\\Windows', 'Fonts'), join(process.env.LOCALAPPDATA ?? '', 'Microsoft', 'Windows', 'Fonts')]
-        : ['/Library/Fonts', '/System/Library/Fonts', join(homedir(), 'Library', 'Fonts')]
+    // No fontconfig (macOS): scan the usual folders.
+    const dirs = ['/Library/Fonts', '/System/Library/Fonts', join(homedir(), 'Library', 'Fonts')]
     const out: SystemFont[] = []
     for (const d of dirs) await scanDir(d, out)
     return dedupe(out)
